@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from git_worktree_inspector import inspect
+from git_worktree_inspector import filter_worktrees, format_summary, inspect
 import git_worktree_inspector.core as core
 
 
@@ -237,6 +237,75 @@ class InspectorTests(unittest.TestCase):
         self.assertNotIn('\\udcff', proc.stdout.lower())
         payload = json.loads(proc.stdout)
         self.assertTrue(payload['complete'])
+
+    def test_max_ahead_commits_caps_shas_and_preserves_counts(self):
+        for idx in range(3):
+            git(self.worktree, 'commit', '--allow-empty', '-m', f'c{idx}')
+        res_full = inspect(str(self.repo))
+        wt_full = {r['path']: r for r in res_full['worktrees']}[str(self.worktree)]
+        self.assertEqual(wt_full['upstream']['commits_not_in_local_remote_refs'], 4)
+        self.assertEqual(len(wt_full['upstream']['ahead_commits']), 4)
+        self.assertFalse(wt_full['upstream']['ahead_commits_truncated'])
+
+        res_cap = inspect(str(self.repo), max_ahead_commits=2)
+        wt_cap = {r['path']: r for r in res_cap['worktrees']}[str(self.worktree)]
+        self.assertEqual(wt_cap['upstream']['commits_not_in_local_remote_refs'], 4)
+        self.assertEqual(len(wt_cap['upstream']['ahead_commits']), 2)
+        self.assertTrue(wt_cap['upstream']['ahead_commits_truncated'])
+
+        res_zero = inspect(str(self.repo), max_ahead_commits=0)
+        wt_zero = {r['path']: r for r in res_zero['worktrees']}[str(self.worktree)]
+        self.assertEqual(wt_zero['upstream']['commits_not_in_local_remote_refs'], 4)
+        self.assertEqual(wt_zero['upstream']['ahead_commits'], [])
+        self.assertTrue(wt_zero['upstream']['ahead_commits_truncated'])
+
+        for bad in (-1, True, '5'):
+            with self.assertRaises(ValueError):
+                inspect(str(self.repo), max_ahead_commits=bad)
+
+    def test_filter_worktrees_and_cli_only_preserves_full_repo_completeness(self):
+        (self.worktree / 'dirty.txt').write_text('dirty\n')
+        res = inspect(str(self.repo))
+        filtered = filter_worktrees(res, only=('dirty',))
+        self.assertEqual([r['path'] for r in filtered['worktrees']], [str(self.worktree)])
+        self.assertEqual(filtered['filter'], {'only': ['dirty'], 'matched_worktrees': 1, 'total_worktrees': 2})
+        with self.assertRaises(ValueError):
+            filter_worktrees(res, only=('bogus',))
+
+        # CLI --only dirty must still exit 2 and report complete=False when another worktree errors.
+        git(self.repo, 'config', 'branch.feature.remote', 'origin')
+        git(self.repo, 'config', 'branch.feature.merge', 'refs/heads/missing')
+        proc = subprocess.run([sys.executable, '-B', '-m', 'git_worktree_inspector',
+                               str(self.repo), '--only', 'dirty'],
+                              cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload['complete'])
+        self.assertEqual(payload['filter']['matched_worktrees'], 0)
+        self.assertEqual(payload['filter']['total_worktrees'], 2)
+        self.assertTrue(payload['errors'])
+
+    def test_summary_format_cli_and_api(self):
+        (self.worktree / 'dirty.txt').write_text('dirty\n')
+        res = inspect(str(self.repo), base='main', max_ahead_commits=0)
+        text = format_summary(res)
+        self.assertIn('GIT WORKTREE INSPECTOR', text)
+        self.assertIn('STATE', text)
+        self.assertIn('dirty', text)
+        self.assertIn(str(self.worktree), text)
+
+        proc = subprocess.run([sys.executable, '-B', '-m', 'git_worktree_inspector',
+                               str(self.repo), '--only', 'dirty', '--format', 'summary'],
+                              cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('filter: dirty', proc.stdout)
+        self.assertIn(str(self.worktree), proc.stdout)
+
+        err_proc = subprocess.run([sys.executable, '-B', '-m', 'git_worktree_inspector',
+                                   str(self.repo), '--base', 'nonexistent', '--format', 'summary'],
+                                  cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(err_proc.returncode, 1)
+        self.assertIn('ERROR:', err_proc.stderr)
 
 
 if __name__ == '__main__':

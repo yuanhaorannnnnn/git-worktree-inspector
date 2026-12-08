@@ -1,0 +1,36 @@
+# git-worktree-inspector (llms.txt)
+> Local, read-only Git worktree inventory for agents and developer tools.
+> Package: 0.1.0 | Schema: 1.0.0 | License: Apache-2.0 | Deps: Python 3.9+ stdlib, Git 2.36+
+
+## Install
+- CLI/API: `python3 -m pip install "git+https://github.com/yuanhaorannnnnn/git-worktree-inspector.git"`
+- Run from source: `python3 -B -m git_worktree_inspector /path/to/repo`
+- Agent skill: `npx skills add yuanhaorannnnnn/git-worktree-inspector --skill git-worktree-inspector`
+
+## CLI
+`git-worktree-inspector REPOSITORY [--base REF] [--timeout SECONDS] [--max-ahead-commits N] [--only {dirty,conflicts,errors,unstable}]... [--format {json,summary}]`
+- Exit 0: complete observation.
+- Exit 2: partial/unstable observation (inspect `errors` and each `worktrees[].snapshot_stable`).
+- Exit 1: invalid repository, base, or arguments (`{"schema_version":"1.0.0","complete":false,"error":"..."}` in JSON mode; `ERROR: ...` on stderr in summary mode).
+- Large local-only repos: pass `--max-ahead-commits 0` (counts only) or `--max-ahead-commits 20` to avoid huge SHA arrays.
+- Triage: `--only dirty --only errors` filters `worktrees` and adds `filter` metadata without altering `complete`, `errors`, or exit code.
+
+## Python API
+```python
+from git_worktree_inspector import (
+    GitError, SCHEMA_VERSION, VALID_FILTERS, __version__,
+    filter_worktrees, format_summary, inspect,
+)
+result = inspect('/path/to/repo', base=None, timeout=30, max_ahead_commits=None)
+subset = filter_worktrees(result, only=('dirty', 'conflicts'))
+text = format_summary(subset)
+```
+
+## Schema (1.0.0)
+- Top-level (exit 0/2): `schema_version`, `observed_at_utc`, `repository.{root,git_common_dir}`, `base`, `worktrees[]`, `errors[]`, `complete`, `limitations[]`, optional `filter.{only,matched_worktrees,total_worktrees}`.
+- Worktree row: `path`, `branch`, `head`, `detached`, `bare`, `locked` (`bool|str`), `prunable` (`bool|str`), `git_status` (`[{status,path,original_path?}]`), `git_visible_clean`, `has_conflicts`, `upstream.{state,ref,commit,ahead,behind,commits_not_in_local_remote_refs?,ahead_commits,ahead_commits_truncated}`, `comparison`, `snapshot_stable`, `active_writer` (`"unknown"`), `task_ownership` (`"unknown"`), `ignored_files` (`"not_inspected"`), optional `error`.
+
+## Strict Boundaries
+- Never runs fetch, push, checkout, clean, reset, prune, or hooks (`--no-optional-locks`, `core.fsmonitor=false`, strips inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`).
+- Local refs only; `committed_trees_equal` ignores uncommitted and ignored files; observations are non-atomic.
+- Does not infer task ownership, active writers, or safe-to-remove status.

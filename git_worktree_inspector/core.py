@@ -6,9 +6,10 @@ import math
 import os
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Iterable
 
 SCHEMA_VERSION = '1.0.0'
+VALID_FILTERS = ('dirty', 'conflicts', 'errors', 'unstable')
 _STRIP_GIT_ENV = (
     'GIT_DIR',
     'GIT_WORK_TREE',
@@ -139,9 +140,13 @@ def comparison(repo: str, base_sha: str, head: str, timeout: float) -> dict[str,
             'committed_trees_equal': base_tree == head_tree, 'includes_working_changes': False}
 
 
-def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[str, Any]:
+def inspect(repo: str, *, base: str | None = None, timeout: float = 30,
+            max_ahead_commits: int | None = None) -> dict[str, Any]:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('timeout must be a finite positive number')
+    if max_ahead_commits is not None:
+        if isinstance(max_ahead_commits, bool) or not isinstance(max_ahead_commits, int) or max_ahead_commits < 0:
+            raise ValueError('max_ahead_commits must be a non-negative integer')
     repo_path = str(Path(repo).resolve())
     root = decode(git(repo_path, 'rev-parse', '--show-toplevel', timeout=timeout).rstrip(b'\r\n'))
     root = str(Path(root).resolve())
@@ -184,14 +189,30 @@ def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[
             if upstream['state'] == 'configured' and head is not None:
                 counts = git(path, 'rev-list', '--left-right', '--count', upstream['commit'] + '...' + head, timeout=timeout).decode('ascii').split()
                 upstream['behind'], upstream['ahead'] = int(counts[0]), int(counts[1])
-                upstream['ahead_commits'] = git(path, 'rev-list', upstream['commit'] + '..' + head, timeout=timeout).decode('ascii').splitlines()
+                if max_ahead_commits == 0:
+                    upstream['ahead_commits'] = []
+                elif max_ahead_commits is not None:
+                    upstream['ahead_commits'] = git(path, 'rev-list', f'--max-count={max_ahead_commits}',
+                                                    upstream['commit'] + '..' + head, timeout=timeout).decode('ascii').splitlines()
+                else:
+                    upstream['ahead_commits'] = git(path, 'rev-list', upstream['commit'] + '..' + head, timeout=timeout).decode('ascii').splitlines()
+                upstream['ahead_commits_truncated'] = upstream['ahead'] > len(upstream['ahead_commits'])
             elif head is not None:
                 # A local-only result cannot establish remote publication.
-                commits = git(path, 'rev-list', head, '--not', '--remotes', timeout=timeout).decode('ascii').splitlines()
-                upstream['commits_not_in_local_remote_refs'] = len(commits)
+                if max_ahead_commits is None:
+                    commits = git(path, 'rev-list', head, '--not', '--remotes', timeout=timeout).decode('ascii').splitlines()
+                    total_unpushed = len(commits)
+                else:
+                    total_unpushed = int(git(path, 'rev-list', '--count', head, '--not', '--remotes', timeout=timeout).decode('ascii').strip())
+                    commits = ([] if max_ahead_commits == 0 else
+                               git(path, 'rev-list', f'--max-count={max_ahead_commits}',
+                                   head, '--not', '--remotes', timeout=timeout).decode('ascii').splitlines())
+                upstream['commits_not_in_local_remote_refs'] = total_unpushed
                 upstream['ahead_commits'] = commits
+                upstream['ahead_commits_truncated'] = total_unpushed > len(commits)
             else:
                 upstream['ahead_commits'] = []
+                upstream['ahead_commits_truncated'] = False
             cmp = comparison(root, base_sha, head, timeout) if base_sha and head else None
             after = read_status(path, timeout)
             if unborn:
@@ -218,3 +239,113 @@ def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[
             'limitations': ['Local refs only; no fetch or remote verification.',
                 'Ignored files, active writers, ownership, and safe-to-remove state are not determined.',
                 'Observations are non-atomic; unchanged status does not prove file contents or upstream did not change.']}
+
+
+def _matches_filter(row: dict[str, Any], name: str) -> bool:
+    if name == 'dirty':
+        return row.get('git_visible_clean') is False
+    if name == 'conflicts':
+        return row.get('has_conflicts') is True
+    if name == 'errors':
+        return bool(row.get('error'))
+    if name == 'unstable':
+        return row.get('snapshot_stable') is False
+    raise ValueError(f'unknown filter: {name}')
+
+
+def filter_worktrees(result: dict[str, Any], *, only: Iterable[str] = ()) -> dict[str, Any]:
+    selected: list[str] = []
+    for name in only:
+        if name not in VALID_FILTERS:
+            raise ValueError(f'unknown filter: {name}')
+        if name not in selected:
+            selected.append(name)
+    if not selected:
+        return result
+    all_rows = result['worktrees']
+    matched = [row for row in all_rows if any(_matches_filter(row, name) for name in selected)]
+    filtered = dict(result)
+    filtered['worktrees'] = matched
+    filtered['filter'] = {
+        'only': selected,
+        'matched_worktrees': len(matched),
+        'total_worktrees': len(all_rows),
+    }
+    return filtered
+
+
+def _row_state(row: dict[str, Any]) -> str:
+    if row.get('error'):
+        return 'error'
+    if not row.get('snapshot_stable'):
+        return 'unstable'
+    if row.get('has_conflicts'):
+        return 'conflict'
+    if row.get('git_visible_clean') is False:
+        return 'dirty'
+    return 'clean'
+
+
+def _row_branch(row: dict[str, Any]) -> str:
+    if row.get('bare'):
+        return '(bare)'
+    branch = row.get('branch')
+    if isinstance(branch, str) and branch:
+        return branch.removeprefix('refs/heads/')
+    if row.get('detached'):
+        return '(detached)'
+    return '(unborn)'
+
+
+def _row_upstream(row: dict[str, Any]) -> str:
+    upstream = row.get('upstream')
+    if not isinstance(upstream, dict):
+        return '-'
+    state = upstream.get('state')
+    mark = '*' if upstream.get('ahead_commits_truncated') else ''
+    if state == 'configured':
+        return f"+{upstream.get('ahead')}/-{upstream.get('behind')}{mark}"
+    if state == 'not_configured':
+        return f"local(+{upstream.get('commits_not_in_local_remote_refs')}){mark}"
+    if state == 'detached':
+        return f"detached(+{upstream.get('commits_not_in_local_remote_refs')}){mark}"
+    if state == 'unborn':
+        return 'unborn'
+    return str(state or '-')
+
+
+def format_summary(result: dict[str, Any]) -> str:
+    repo = result.get('repository', {})
+    worktrees = result.get('worktrees', [])
+    flt = result.get('filter')
+    count_label = (f"{flt['matched_worktrees']}/{flt['total_worktrees']}"
+                   if isinstance(flt, dict) else str(len(worktrees)))
+    lines = [
+        f"GIT WORKTREE INSPECTOR | schema {result.get('schema_version')} | complete={str(bool(result.get('complete'))).lower()} | worktrees={count_label}",
+        f"root: {repo.get('root')}",
+        f"common: {repo.get('git_common_dir')}",
+    ]
+    base = result.get('base')
+    if isinstance(base, dict):
+        lines.append(f"base: {base.get('requested')} ({str(base.get('commit', ''))[:8]})")
+    if isinstance(flt, dict):
+        lines.append(f"filter: {','.join(flt.get('only', []))}")
+    lines.append('')
+    table = [('STATE', 'BRANCH', 'HEAD', 'UPSTREAM', 'CHANGES', 'PATH')]
+    for row in worktrees:
+        head = row.get('head')
+        head_short = head[:8] if isinstance(head, str) and head else ('unborn' if row.get('upstream', {}) and row.get('upstream', {}).get('state') == 'unborn' else '-')
+        status = row.get('git_status')
+        changes = str(len(status)) if isinstance(status, list) else '-'
+        table.append((_row_state(row), _row_branch(row), head_short, _row_upstream(row), changes, str(row.get('path') or '-')))
+    widths = [max(len(r[i]) for r in table) for i in range(5)]
+    for r in table:
+        prefix = '  '.join(r[i].ljust(widths[i]) for i in range(5))
+        lines.append(f'{prefix}  {r[5]}')
+    errors = result.get('errors') or []
+    if errors:
+        lines.append('')
+        lines.append('ERRORS:')
+        for err in errors:
+            lines.append(f"  - {err.get('path')}: {err.get('error')}")
+    return '\n'.join(lines)
