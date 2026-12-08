@@ -1,5 +1,16 @@
 # CLI and Python API — package 0.1.0 / JSON schema 1.0.0
 
+## Quick start
+
+Requires Python 3.9+ and Git with `worktree list --porcelain -z` and `rev-parse --path-format=absolute` support. The CLI uses the Python standard library. Install from GitHub:
+
+```sh
+python3 -m pip install 'git+https://github.com/yuanhaorannnnnn/git-worktree-inspector.git'
+git-worktree-inspector /path/to/repository --format summary
+```
+
+From a source checkout, run `python3 -B -m git_worktree_inspector /path/to/repository` without installing. Use `--base main` to compare against a local ref, or `--only dirty --only errors --max-ahead-commits 20` to focus on dirty or failed worktrees and limit the reported ahead commit IDs.
+
 ## CLI
 
 ```
@@ -35,6 +46,16 @@ else:
 ```
 
 A returned dictionary is equivalent to the CLI JSON (the CLI additionally replaces lone surrogates from non-UTF-8 OS paths with U+FFFD so stdout stays valid RFC 8259 JSON). Invalid root, missing Git or invalid base raises `GitError`; invalid `timeout`, negative/non-int `max_ahead_commits`, or unknown filter raises `ValueError`. Individual worktree failures are returned in `errors`, not raised as a whole-repository error. `SCHEMA_VERSION` describes output shape, independent of the package version `__version__`.
+
+## Agent skill
+
+Install the [agent skill](../skills/git-worktree-inspector/SKILL.md) for Codex:
+
+```sh
+npx skills add yuanhaorannnnnn/git-worktree-inspector --skill git-worktree-inspector --agent codex
+```
+
+From a local checkout, replace the repository slug with the checkout path or copy the skill directory to the agent's skill path. Install the CLI and its Python and Git prerequisites separately.
 
 ## Interpretation
 
