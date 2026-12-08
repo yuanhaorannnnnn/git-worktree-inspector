@@ -31,6 +31,14 @@ class PackagingTest(unittest.TestCase):
                                    cwd=root, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             self.assertTrue(probe.stdout.strip().endswith('0.1.0'))
+            script_dir = target / ('Scripts' if os.name == 'nt' else 'bin')
+            script_name = 'git-worktree-inspector.exe' if os.name == 'nt' else 'git-worktree-inspector'
+            console_script = script_dir / script_name
+            self.assertTrue(console_script.exists(), f'missing console script: {console_script}')
+            cli_probe = subprocess.run([str(console_script), '--version'],
+                                       cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(cli_probe.returncode, 0, cli_probe.stderr)
+            self.assertTrue(cli_probe.stdout.strip().endswith('0.1.0'))
 
 
 if __name__ == '__main__':

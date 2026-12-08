@@ -20,7 +20,8 @@ def git(repo, *args, check=True):
 class InspectorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self.tmp.name) / 'repo'
+        tmp_root = Path(self.tmp.name).resolve()
+        self.repo = tmp_root / 'repo'
         self.repo.mkdir()
         git(self.repo, 'init', '-b', 'main')
         git(self.repo, 'config', 'user.name', 'Test')
@@ -28,7 +29,7 @@ class InspectorTests(unittest.TestCase):
         (self.repo / 'file.txt').write_text('base\n')
         git(self.repo, 'add', '.')
         git(self.repo, 'commit', '-m', 'base')
-        self.worktree = Path(self.tmp.name) / 'work tree'
+        self.worktree = tmp_root / 'work tree'
         git(self.repo, 'worktree', 'add', '-b', 'feature', str(self.worktree))
 
     def tearDown(self):
@@ -137,6 +138,105 @@ class InspectorTests(unittest.TestCase):
                               cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
         self.assertTrue(proc.stdout.strip().endswith(__version__))
+
+    def test_ignores_inherited_git_env_vars(self):
+        other = self.repo.parent / 'other'
+        other.mkdir()
+        git(other, 'init', '-b', 'other-main')
+        git(other, 'config', 'user.name', 'Test')
+        git(other, 'config', 'user.email', 'test@example.invalid')
+        (other / 'o.txt').write_text('other\n')
+        git(other, 'add', '.')
+        git(other, 'commit', '-m', 'other')
+        polluted = {
+            'GIT_DIR': str(other / '.git'),
+            'GIT_WORK_TREE': str(other),
+            'GIT_INDEX_FILE': str(other / '.git' / 'index'),
+        }
+        with patch.dict(os.environ, polluted, clear=False):
+            result, rows = self.rows()
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['repository']['root'], str(self.repo))
+        self.assertIn(str(self.worktree), rows)
+
+    def test_bare_backed_linked_worktree_reports_bare_unsupported(self):
+        bare = self.repo.parent / 'bare.git'
+        git(self.repo.parent, 'clone', '--bare', str(self.repo), str(bare))
+        linked = self.repo.parent / 'linked-from-bare'
+        git(bare, 'worktree', 'add', '-b', 'wt1', str(linked))
+        result = inspect(str(linked))
+        rows = {r['path']: r for r in result['worktrees']}
+        self.assertFalse(result['complete'])
+        self.assertTrue(rows[str(bare)]['bare'])
+        self.assertIn('bare', rows[str(bare)]['error'])
+        self.assertNotIn('HEAD changed', rows[str(bare)]['error'])
+        self.assertFalse(rows[str(linked)]['bare'])
+        self.assertTrue(rows[str(linked)]['snapshot_stable'])
+        self.assertTrue(rows[str(linked)]['git_visible_clean'])
+
+    def test_timeout_validation_rejects_non_finite_and_bool(self):
+        for bad in (0, -1, float('nan'), float('inf'), float('-inf'), True):
+            with self.assertRaises(ValueError):
+                inspect(str(self.repo), timeout=bad)
+        for flag in ('inf', 'nan', '0'):
+            proc = subprocess.run([sys.executable, '-B', '-m', 'git_worktree_inspector',
+                                   str(self.repo), '--timeout', flag],
+                                  cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.stderr, '')
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload['complete'])
+            self.assertIn('error', payload)
+
+    def test_orphan_worktree_and_unborn_with_remotes(self):
+        git(self.worktree, 'checkout', '--orphan', 'orphan-branch')
+        git(self.worktree, 'rm', '-rf', '--quiet', '.')
+        result, rows = self.rows(base='main')
+        self.assertTrue(result['complete'], result['errors'])
+        row = rows[str(self.worktree)]
+        self.assertIsNone(row['head'])
+        self.assertEqual(row['upstream']['state'], 'unborn')
+        self.assertIsNone(row['comparison'])
+        self.assertTrue(row['snapshot_stable'])
+
+        unborn_repo = self.repo.parent / 'unborn-with-remote'
+        unborn_repo.mkdir()
+        git(unborn_repo, 'init', '-b', 'main')
+        git(unborn_repo, 'remote', 'add', 'origin', str(self.repo))
+        git(unborn_repo, 'fetch', 'origin')
+        unborn_res = inspect(str(unborn_repo))
+        self.assertTrue(unborn_res['complete'], unborn_res['errors'])
+        self.assertIsNone(unborn_res['worktrees'][0]['head'])
+        self.assertEqual(unborn_res['worktrees'][0]['upstream']['state'], 'unborn')
+
+    def test_branch_remote_only_without_merge_is_not_configured(self):
+        git(self.repo, 'config', 'branch.feature.remote', 'origin')
+        result, rows = self.rows()
+        self.assertTrue(result['complete'], result['errors'])
+        self.assertEqual(rows[str(self.worktree)]['upstream']['state'], 'not_configured')
+
+    def test_locked_without_and_with_reason(self):
+        git(self.repo, 'worktree', 'lock', str(self.worktree))
+        _, rows = self.rows()
+        self.assertIs(rows[str(self.worktree)]['locked'], True)
+        git(self.repo, 'worktree', 'unlock', str(self.worktree))
+        git(self.repo, 'worktree', 'lock', '--reason', 'on removable drive', str(self.worktree))
+        _, rows = self.rows()
+        self.assertEqual(rows[str(self.worktree)]['locked'], 'on removable drive')
+
+    def test_cli_sanitizes_non_utf8_surrogates(self):
+        raw_path = os.fsencode(str(self.worktree)) + b'/bad_\xff_name.txt'
+        try:
+            with open(raw_path, 'wb') as handle:
+                handle.write(b'data')
+        except OSError:
+            self.skipTest('filesystem does not allow non-UTF-8 filenames')
+        proc = subprocess.run([sys.executable, '-B', '-m', 'git_worktree_inspector', str(self.repo)],
+                              cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn('\\udcff', proc.stdout.lower())
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload['complete'])
 
 
 if __name__ == '__main__':

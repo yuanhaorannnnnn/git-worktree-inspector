@@ -36,7 +36,7 @@ To install from an existing local source directory, replace the repository name 
 
 ## Use the result
 
-The CLI emits versioned JSON. Check process status, `complete`, `errors`, and each worktree's `snapshot_stable` before interpreting data. Local refs are not live remote verification; Git-visible cleanliness excludes ignored files. Equal committed trees do not include uncommitted changes. Task ownership, active writers and safe-to-remove state are not determined. Output can contain sensitive local paths and filenames.
+The CLI emits versioned JSON. Check process status, `complete`, `errors` (or top-level `error` on exit `1`), and each worktree's `snapshot_stable` before interpreting data. Local refs are not live remote verification; Git-visible cleanliness excludes ignored files. Equal committed trees do not include uncommitted changes. Task ownership, active writers and safe-to-remove state are not determined. Output can contain sensitive local paths and filenames.
 
 [CLI and Python API reference](docs/api.md) covers options, exit codes, response fields and limits.
 

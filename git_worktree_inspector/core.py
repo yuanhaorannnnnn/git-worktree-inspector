@@ -2,31 +2,61 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
 SCHEMA_VERSION = '1.0.0'
+_STRIP_GIT_ENV = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_COMMON_DIR',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_NAMESPACE',
+    'GIT_PREFIX',
+)
 
 
 class GitError(Exception):
     pass
 
 
-def git(repo: str, *args: str, timeout: float = 30) -> bytes:
-    env = os.environ.copy()
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _STRIP_GIT_ENV}
     env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_PAGER='cat')
+    return env
+
+
+def git(repo: str, *args: str, timeout: float = 30) -> bytes:
     command = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', repo, *args]
     try:
         p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=env, timeout=timeout, check=False)
+                           env=_git_env(), timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError(f'git execution failed: {exc}') from exc
     if p.returncode:
         detail = p.stderr.decode('utf-8', 'replace').strip()
         raise GitError(f'git {args[0]} failed ({p.returncode}): {detail}')
     return p.stdout
+
+
+def _git_config_get(repo: str, key: str, timeout: float) -> str | None:
+    command = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', repo, 'config', '--get', key]
+    try:
+        p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=_git_env(), timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitError(f'git config failed: {exc}') from exc
+    if p.returncode == 1:
+        return None
+    if p.returncode != 0:
+        detail = p.stderr.decode('utf-8', 'replace').strip()
+        raise GitError(f'unable to read upstream configuration ({p.returncode}): {detail}')
+    return decode(p.stdout.rstrip(b'\r\n')).strip() or None
 
 
 def decode(data: bytes) -> str:
@@ -39,7 +69,7 @@ def resolve_commit(repo: str, ref: str, timeout: float) -> str:
 
 def common_dir(repo: str, timeout: float) -> str:
     result = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir', timeout=timeout)
-    return str(Path(decode(result.rstrip(b'\n'))).resolve())
+    return str(Path(decode(result.rstrip(b'\r\n'))).resolve())
 
 
 def list_worktrees(repo: str, timeout: float) -> list[dict[str, Any]]:
@@ -82,19 +112,18 @@ def read_status(repo: str, timeout: float) -> list[dict[str, str]]:
 def branch_upstream(repo: str, branch: str | None, timeout: float) -> dict[str, Any]:
     if not branch:
         return {'state': 'detached', 'ref': None, 'commit': None, 'ahead': None, 'behind': None}
-    full = git(repo, 'for-each-ref', '--format=%(upstream)', branch, timeout=timeout).decode('utf-8', 'replace').strip()
+    full = decode(git(repo, 'for-each-ref', '--format=%(upstream)', branch, timeout=timeout).rstrip(b'\r\n')).strip()
     if not full:
         # Resolve configuration separately: a configured but missing ref must not look unconfigured.
         short = branch.removeprefix('refs/heads/')
         # rev-parse distinguishes an unset upstream from a configured but missing upstream.
         try:
-            full = git(repo, 'rev-parse', '--symbolic-full-name', '@{upstream}', timeout=timeout).decode('utf-8', 'replace').strip()
+            full = decode(git(repo, 'rev-parse', '--symbolic-full-name', '@{upstream}', timeout=timeout).rstrip(b'\r\n')).strip()
         except GitError:
-            # Inspect branch configuration without treating Git's not-found exit as success for other commands.
-            p = subprocess.run(['git', '--no-optional-locks', '-C', repo, 'config', '--get', f'branch.{short}.remote'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0'), timeout=timeout)
-            if p.returncode not in (0, 1):
-                raise GitError('unable to read upstream configuration')
-            if p.returncode == 0 and p.stdout.strip():
+            # An upstream requires both branch.<name>.remote and branch.<name>.merge in Git.
+            remote = _git_config_get(repo, f'branch.{short}.remote', timeout)
+            merge = _git_config_get(repo, f'branch.{short}.merge', timeout)
+            if remote and merge:
                 return {'state': 'configured_unresolved', 'ref': None, 'commit': None, 'ahead': None, 'behind': None}
             return {'state': 'not_configured', 'ref': None, 'commit': None, 'ahead': None, 'behind': None}
     commit = resolve_commit(repo, full, timeout)
@@ -111,10 +140,10 @@ def comparison(repo: str, base_sha: str, head: str, timeout: float) -> dict[str,
 
 
 def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[str, Any]:
-    if timeout <= 0:
-        raise ValueError('timeout must be positive')
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('timeout must be a finite positive number')
     repo_path = str(Path(repo).resolve())
-    root = decode(git(repo_path, 'rev-parse', '--show-toplevel', timeout=timeout).rstrip(b'\n'))
+    root = decode(git(repo_path, 'rev-parse', '--show-toplevel', timeout=timeout).rstrip(b'\r\n'))
     root = str(Path(root).resolve())
     shared = common_dir(root, timeout)
     base_sha = resolve_commit(root, base, timeout) if base is not None else None
@@ -123,8 +152,9 @@ def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[
     for item in listed:
         path = item.get('worktree')
         row: dict[str, Any] = {'path': path, 'branch': item.get('branch'), 'head': item.get('HEAD'),
-            'detached': bool(item.get('detached')), 'locked': item.get('locked', False),
-            'prunable': item.get('prunable', False), 'git_status': None, 'git_visible_clean': None,
+            'detached': bool(item.get('detached')), 'bare': bool(item.get('bare')),
+            'locked': item.get('locked', False), 'prunable': item.get('prunable', False),
+            'git_status': None, 'git_visible_clean': None,
             'has_conflicts': None, 'upstream': None, 'comparison': None, 'snapshot_stable': False,
             'active_writer': 'unknown', 'task_ownership': 'unknown', 'ignored_files': 'not_inspected'}
         try:
@@ -132,12 +162,15 @@ def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[
                 raise GitError('worktree record has no path')
             if common_dir(path, timeout) != shared:
                 raise GitError('worktree Git common directory mismatch')
+            if item.get('bare'):
+                raise GitError('bare worktree entry is unsupported')
             enumerated_head = item.get('HEAD')
-            unborn = isinstance(enumerated_head, str) and not enumerated_head.strip('0')
+            unborn = isinstance(enumerated_head, str) and bool(enumerated_head) and not enumerated_head.strip('0')
             if unborn:
-                git(path, 'symbolic-ref', '-q', 'HEAD', timeout=timeout)
-                if git(path, 'for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/remotes/', timeout=timeout).strip():
-                    raise GitError('HEAD missing while local or remote refs exist')
+                row['head'] = None
+                sym = decode(git(path, 'symbolic-ref', '-q', 'HEAD', timeout=timeout).rstrip(b'\r\n'))
+                if git(path, 'for-each-ref', '--format=%(refname)', sym, timeout=timeout).strip():
+                    raise GitError('HEAD changed after worktree enumeration')
                 head = None
             else:
                 head = resolve_commit(path, 'HEAD', timeout)
@@ -164,7 +197,8 @@ def inspect(repo: str, *, base: str | None = None, timeout: float = 30) -> dict[
             if unborn:
                 current_items = list_worktrees(root, timeout)
                 end_entry = next((v for v in current_items if v.get('worktree') == path), None)
-                end_head = None if end_entry and not str(end_entry.get('HEAD', '')).strip('0') else 'changed'
+                end_head_raw = end_entry.get('HEAD') if end_entry else None
+                end_head = None if isinstance(end_head_raw, str) and end_head_raw and not end_head_raw.strip('0') else 'changed'
             else:
                 end_head = resolve_commit(path, 'HEAD', timeout)
             stable = before == after and head == end_head
