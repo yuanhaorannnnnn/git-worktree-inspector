@@ -19,8 +19,6 @@ INTERFACES:
  - REFERENCE  docs/api.md | docs/llms.txt
 ```
 
-~*~
-
 ### ABOUT
 
 Local, read-only Git worktree inventory for agents and developer tools.
